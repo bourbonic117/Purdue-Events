@@ -25,6 +25,7 @@ make_mockup.py still works. Extra fields: organizer, tags, perks, sources.
 import argparse
 import json
 import re
+import sys
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -42,10 +43,56 @@ TIMEOUT = 20
 DAYS_AHEAD = 30
 DEBUG = False
 
-# IU's calendar groups events by "group" name. If the IU source returns 0
-# events, this is the first thing to check (open events.iu.edu/indianapolis/,
-# DevTools > Network, and look at the live/json request it makes).
-IU_JSON = "https://events.iu.edu/live/json/events/group/Indianapolis/"
+# IU's calendar (LiveWhale) is split into group calendars. These are the
+# student-facing IU Indianapolis groups, from IU's published list:
+# documentation.events.iu.edu/groups/groups-list.html
+# To add or remove one, edit a line: {group ID: "name"}. Events listed in more
+# than one group are merged by the duplicate check, so overlap is fine.
+IU_GROUPS = {
+    # Campus-wide
+    4: "IU Indianapolis",
+    342: "IU Indianapolis Featured Events",
+    40: "IU Indianapolis Events and Conference Services",
+    # Student life and support
+    24: "IU Indianapolis Student Affairs",
+    484: "IU Indianapolis Student Services",
+    460: "IU Indianapolis Undergraduate Student Government",
+    481: "IU Indianapolis First-Year Experience",
+    377: "IU Indianapolis First-Generation",
+    283: "IU Indianapolis Center for Transfer and Adult Students",
+    555: "IU Indianapolis LGBTQ+ Center",
+    440: "IU Indianapolis Gamers Hall",
+    388: "IU Indianapolis Jagathon Dance Marathon",
+    286: "IU Indianapolis Honors College",
+    50: "IU Indianapolis Athletics",
+    298: "IU Indianapolis Center for Service and Learning",
+    297: "IU Indianapolis Institute for Engaged Learning",
+    442: "IU Indianapolis Students Advocating for Others",
+    338: "IU Indianapolis Political Engagement",
+    73: "IU Indianapolis Sustainability",
+    66: "IU Indianapolis Office for Women",
+    102: "IU Indianapolis Office of International Affairs",
+    305: "IU Indianapolis Diversity Enrichment and Achievement Program",
+    311: "IU Indianapolis 21st Century Scholars Success Program",
+    537: "IU Indianapolis TRIO Student Support Services",
+    568: "IU Indianapolis University College",
+    133: "IU Indianapolis University Library",
+    292: "IU Indianapolis Bepko Learning Center",
+    # Career and internships
+    273: "IU Indianapolis Career Services",
+    351: "IU Indianapolis Fall Career Week",
+    217: "IU Indianapolis Office of Student Employment",
+    519: "IU Indianapolis Sophomore Internship Program",
+    281: "IU Indianapolis Life-Health Sciences Internship Program",
+    # Schools (most relevant to Purdue Indianapolis majors)
+    70: "Purdue School of Engineering and Technology",
+    63: "IU Indianapolis Luddy School of Informatics, Computing, and Engineering",
+    300: "IU Indianapolis School of Science",
+    266: "IU Indianapolis Kelley School of Business",
+    37: "IU Indianapolis School of Liberal Arts",
+    331: "IU Indianapolis O'Neill School of Public and Environmental Affairs",
+    246: "Herron School of Art and Design",
+}
 
 
 # ----------------------------------------------------------------------
@@ -153,7 +200,8 @@ def fetch_boilerlink():
     base = "https://boilerlink.purdue.edu"
     now = datetime.now(timezone.utc)
     out, skip, take = [], 0, 100
-    while skip < 500:  # safety cap
+    cutoff = now + timedelta(days=DAYS_AHEAD)
+    while skip < 3000:  # safety cap; normally we stop at the date cutoff below
         data = get(base + "/api/discovery/event/search", params={
             "endsAfter": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "orderByField": "endsOn",
@@ -175,6 +223,9 @@ def fetch_boilerlink():
                 e.get("categoryNames"), e.get("benefitNames")))
         if len(rows) < take:
             break
+        last_end = to_local_iso(rows[-1].get("endsOn"))
+        if last_end and datetime.fromisoformat(last_end) > cutoff:
+            break  # results are sorted by end date, so everything else is later
         skip += take
         time.sleep(0.5)
     return out
@@ -263,22 +314,97 @@ def fetch_campusbord():
 # Source 4: IU Indianapolis (events.iu.edu, LiveWhale JSON)
 # ----------------------------------------------------------------------
 
+def lw_text(value):
+    """Plain text from a LiveWhale value that may be a string, list, or dict."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return lw_text(value.get("title") or value.get("name") or value.get("src") or value.get("url"))
+    if isinstance(value, list):
+        return ", ".join(t for t in (lw_text(v) for v in value) if t)
+    return str(value)
+
+
+def lw_names(items):
+    """List of names from tags / event types given as strings or dicts."""
+    return [t for t in (lw_text(i) for i in (items or [])) if t]
+
+
+def lw_time(iso, ts, utc):
+    """LiveWhale gives times as ISO text, a Unix timestamp, or naive UTC text."""
+    if iso:
+        return iso
+    if ts not in (None, "", 0):
+        try:
+            return datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+        except (TypeError, ValueError, OSError):
+            pass
+    return utc
+
+
+def fetch_iu_group(group_id, label):
+    """One group's upcoming events from IU's LiveWhale calendar (JSON API v2).
+
+    v2 only returns basic fields unless asked, so response_fields/all requests
+    descriptions, locations, and so on. paginate/false returns the whole date
+    range in one response.
+    """
+    today = datetime.now(TZ).date()
+    last = today + timedelta(days=DAYS_AHEAD)
+    url = (f"https://events.iu.edu/live/json/v2/events/group_id/{group_id}"
+           f"/start_date/{today.isoformat()}/end_date/{last.isoformat()}"
+           "/response_fields/all/paginate/false")
+    out, pages = [], 0
+    while url and pages < 5:  # normally one page; the loop is only a safety net
+        data = get(url).json()
+        if isinstance(data, list):
+            rows, nxt = data, None
+        else:
+            rows = data.get("data")
+            if rows is None:
+                rows = data.get("events")
+            if rows is None:
+                raise ValueError("unexpected IU response, top-level keys: "
+                                 + ", ".join(sorted(data)[:8]))
+            links = data.get("links") or {}
+            meta = data.get("meta") or {}
+            nxt = links.get("next") or meta.get("next")
+            nxt = nxt if isinstance(nxt, str) else None
+        if DEBUG and rows:
+            print(f"IU group {group_id} first item keys:", sorted(rows[0].keys()))
+        for e in rows:
+            thumb = lw_text(e.get("thumbnail") or e.get("image"))
+            out.append(make_event(
+                "IU Indianapolis", "https://events.iu.edu/indianapolis/",
+                lw_text(e.get("title")),
+                lw_time(e.get("date_iso"), e.get("date_ts"), e.get("date_utc")),
+                lw_time(e.get("date2_iso"), e.get("date2_ts"), e.get("date2_utc")),
+                lw_text(e.get("description")) or lw_text(e.get("summary")) or "",
+                lw_text(e.get("location")), None, lw_text(e.get("url")),
+                urljoin("https://events.iu.edu/", thumb) if thumb else None,
+                lw_text(e.get("group_title") or e.get("group")) or label,
+                lw_names(e.get("event_types")) + lw_names(e.get("tags")),
+                naive_tz=timezone.utc))
+        url, pages = nxt, pages + 1
+    return out
+
+
 def fetch_iu():
-    data = get(IU_JSON, params={"max": 100}).json()
-    rows = data if isinstance(data, list) else data.get("events", [])
-    out = []
-    for e in rows:
-        cats = e.get("categories") or []
-        tags = [c if isinstance(c, str) else (c or {}).get("title") for c in cats]
-        thumb = e.get("thumbnail")
-        out.append(make_event(
-            "IU Indianapolis", "https://events.iu.edu/indianapolis/",
-            e.get("title"),
-            e.get("date_utc"), e.get("date2_utc"),
-            e.get("description") or e.get("summary"),
-            e.get("location"), None, e.get("url"),
-            urljoin("https://events.iu.edu/", thumb) if thumb else None,
-            e.get("group_title"), tags, naive_tz=timezone.utc))
+    """Fetch every group in IU_GROUPS. LiveWhale asks for under one request
+    per second, so requests are spaced just over a second apart."""
+    out, failed = [], []
+    for group_id, label in IU_GROUPS.items():
+        try:
+            out.extend(fetch_iu_group(group_id, label))
+        except (requests.RequestException, ValueError) as err:
+            failed.append(f"{group_id} ({err})")
+        time.sleep(1.1)
+    if failed:
+        print(f"IU: {len(failed)} of {len(IU_GROUPS)} groups failed: {'; '.join(failed)}")
+        if not out:
+            raise RuntimeError("every IU group request failed")
     return out
 
 
@@ -403,12 +529,17 @@ def main():
     unique, removed = dedupe(window)
     unique.sort(key=lambda e: (e["start"] is None, e["start"] or ""))
 
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(unique, f, indent=2, ensure_ascii=False)
-
     print("\nSource summary")
     for name, count, status in report:
         print(f"  {name:<16} {count:>4} events   {status}")
+
+    # Safety: never overwrite a good events file with an empty one.
+    if not unique:
+        print("\nNo events found from any source. Not writing a new file.")
+        sys.exit(1)
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump(unique, f, indent=2, ensure_ascii=False)
     print(f"\nCollected {len(all_events)}, kept {len(window)} in the next {DAYS_AHEAD} days, "
           f"merged {removed} duplicates -> {len(unique)} unique events")
     print(f"Saved to {args.out}")
